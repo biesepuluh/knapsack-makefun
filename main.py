@@ -1,321 +1,438 @@
 import os
 import sys
+from array import array
 from bisect import bisect_right
 
 
-def mitm(items, W, tv):
-    # Meet in the middle over packed integers: each subset is stored as
-    # (weight << shift) | value, where shift leaves room for any subset
-    # value (subset values never exceed tv < 2**shift, so adding a packed
-    # item never carries into the weight part). Sorting packed ints is
-    # faster than sorting tuples, and q <= lim is exactly weight <= W.
-    n = len(items)
-    h = n // 2
-    shift = tv.bit_length()
-    mask = (1 << shift) - 1
-    lim = ((W + 1) << shift) - 1
+def meet_middle_best(entries, capacity, total_value):
+    # Packed meet-in-the-middle: a subset is encoded as
+    # (weight << value_bits) | value. Because subset values stay
+    # below 2**value_bits, packed addition never carries into the
+    # weight field, so testing against limit_packed is equivalent
+    # to testing weight <= capacity.
+    count = len(entries)
+    half = count >> 1
+    value_bits = total_value.bit_length()
+    value_mask = (1 << value_bits) - 1
+    limit_packed = ((capacity + 1) << value_bits) - 1
 
-    def enum(part):
-        pairs = [0]
-        for wi, vi in part:
-            d = (wi << shift) | vi
-            pairs += [q for p in pairs if (q := p + d) <= lim]
-        pairs.sort()
-        ws = []
-        vs = []
-        best = -1
-        for p in pairs:
-            v = p & mask
-            if v > best:
-                w = p >> shift
-                if ws and ws[-1] == w:
-                    vs[-1] = v
+    def enumerate_frontier(segment):
+        # Build every feasible subset of one half, then keep only
+        # the Pareto frontier (weights rising, best values rising).
+        packed = [0]
+        for item_w, item_v in segment:
+            delta = (item_w << value_bits) | item_v
+            packed += [q for p in packed if (q := p + delta) <= limit_packed]
+        packed.sort()
+        weights = []
+        values = []
+        w_push = weights.append
+        v_push = values.append
+        peak = -1
+        prev_w = -1
+        for entry in packed:
+            val = entry & value_mask
+            if val > peak:
+                wt = entry >> value_bits
+                if wt == prev_w:
+                    values[-1] = val
                 else:
-                    ws.append(w)
-                    vs.append(v)
-                best = v
-        return ws, vs
+                    w_push(wt)
+                    v_push(val)
+                    prev_w = wt
+                peak = val
+        return weights, values
 
-    ws_a, vs_a = enum(items[:h])
-    ws_b, vs_b = enum(items[h:])
-    if len(ws_b) > len(ws_a):
-        ws_a, vs_a, ws_b, vs_b = ws_b, vs_b, ws_a, vs_a
-    best = 0
-    br = bisect_right
-    for w2, v2 in zip(ws_b, vs_b):
-        i = br(ws_a, W - w2) - 1
-        if i >= 0:
-            c = v2 + vs_a[i]
-            if c > best:
-                best = c
-    return best
+    weights_left, values_left = enumerate_frontier(entries[:half])
+    weights_right, values_right = enumerate_frontier(entries[half:])
+    # Walk the shorter frontier, binary-searching into the longer one.
+    if len(weights_right) > len(weights_left):
+        weights_left, values_left, weights_right, values_right = (
+            weights_right, values_right, weights_left, values_left)
+    optimum = 0
+    bisect_fn = bisect_right
+    for cand_w, cand_v in zip(weights_right, values_right):
+        pos = bisect_fn(weights_left, capacity - cand_w) - 1
+        if pos >= 0:
+            combined = cand_v + values_left[pos]
+            if combined > optimum:
+                optimum = combined
+    return optimum
 
 
-def grouped_value_dp(dp, rem, W, tv, cv):
-    # Value DP over the remaining items grouped by value. For a group of
-    # value v with weights sorted ascending and prefix sums P[t] (the
-    # cheapest way to take t of them), the transition on each residue
-    # class x = r + j*v is b[j] = min_t a[j-t] + P[t], where a[j] is the
-    # old dp. P is convex, so the functions f_s(j) = a[s] + P[j-s] cross
-    # each other at most once in order of s; a lower-envelope sweep with
-    # binary-searched crossings evaluates the transition in O(V log V)
-    # per group instead of O(group size * V). The extra candidate
-    # P[j+1] covers taking more group value than x (the rest then needs
-    # value at least a negative number, i.e. weight 0).
-    inf = float("inf")
-    rem.sort(key=lambda p: p[1])
-    n = len(rem)
-    i = 0
-    while i < n:
-        v = rem[i][1]
-        ws = []
-        while i < n and rem[i][1] == v:
-            ws.append(rem[i][0])
-            i += 1
-        ws.sort()
-        k = len(ws)
-        prefix = [0] * (k + 1)
-        s = 0
-        for t in range(k):
-            s += ws[t]
-            prefix[t + 1] = s
-        nc = cv + k * v
-        if nc > tv:
-            nc = tv
-        for r in range(v):
-            if r > nc:
+def grouped_transition_dp(table, remaining, capacity, total_value, covered):
+    # Value DP applied group by group. For a group whose items all
+    # share value gv, sorted weights yield convex prefix sums P, so
+    # each residue class modulo gv needs the min-plus convolution
+    # updated[j] = min_t slice_vals[j-t] + P[t]. Curves
+    # f_s(j) = slice_vals[s] + P[j-s] cross at most once and in
+    # order of s, letting a lower-envelope sweep finish each
+    # convolution in linear time. The extra candidate P[j+1] covers
+    # taking more of the group's value than the target itself.
+    # See build-log.md for the derivation.
+    infinity = float("inf")
+    remaining.sort(key=lambda pair: pair[1])
+    total_items = len(remaining)
+    cursor = 0
+    while cursor < total_items:
+        # Gather one group: every item sharing the value gv.
+        gv = remaining[cursor][1]
+        group_weights = []
+        while cursor < total_items and remaining[cursor][1] == gv:
+            group_weights.append(remaining[cursor][0])
+            cursor += 1
+        group_weights.sort()
+        group_size = len(group_weights)
+        # prefix_weights[t] = weight of the t lightest group items.
+        prefix_weights = [0] * (group_size + 1)
+        running = 0
+        for take in range(group_size):
+            running += group_weights[take]
+            prefix_weights[take + 1] = running
+        new_covered = covered + group_size * gv
+        if new_covered > total_value:
+            new_covered = total_value
+        for residue in range(gv):
+            if residue > new_covered:
                 break
-            a = dp[r:nc + 1:v]
-            m = len(a) - 1
-            env_s = []
-            env_start = []
-            b = [0] * (m + 1)
-            ptr = 0
-            for j in range(m + 1):
-                aj = a[j]
-                start = j
-                while env_s:
-                    sg = env_s[-1]
-                    asg = a[sg]
-                    lo = j
-                    hi = m + 1
+            slice_vals = table[residue:new_covered + 1:gv]
+            slice_last = len(slice_vals) - 1
+            env_idx = []
+            env_from = []
+            updated = [0] * (slice_last + 1)
+            active = 0
+            for col in range(slice_last + 1):
+                col_val = slice_vals[col]
+                entry_at = col
+                # Insert curve col: binary-search where it starts
+                # beating the envelope's last curve, popping curves
+                # it renders useless.
+                while env_idx:
+                    last_idx = env_idx[-1]
+                    last_val = slice_vals[last_idx]
+                    lo = col
+                    hi = slice_last + 1
                     while lo < hi:
-                        mid = (lo + hi) // 2
-                        tj = mid - j
-                        fj = aj + prefix[tj] if tj <= k else inf
-                        tg = mid - sg
-                        fg = asg + prefix[tg] if tg <= k else inf
+                        mid = (lo + hi) >> 1
+                        tj = mid - col
+                        fj = col_val + prefix_weights[tj] if tj <= group_size else infinity
+                        tg = mid - last_idx
+                        fg = last_val + prefix_weights[tg] if tg <= group_size else infinity
                         if fj <= fg:
                             hi = mid
                         else:
                             lo = mid + 1
-                    if lo <= env_start[-1]:
-                        env_s.pop()
-                        env_start.pop()
+                    if lo <= env_from[-1]:
+                        env_idx.pop()
+                        env_from.pop()
                         continue
-                    start = lo
+                    entry_at = lo
                     break
-                if start <= m:
-                    env_s.append(j)
-                    env_start.append(start)
-                if ptr >= len(env_s):
-                    ptr = len(env_s) - 1
-                while ptr + 1 < len(env_s) and env_start[ptr + 1] <= j:
-                    ptr += 1
-                s = env_s[ptr]
-                val = a[s] + prefix[j - s]
-                if j < k:
-                    pj = prefix[j + 1]
-                    if pj < val:
-                        val = pj
-                b[j] = val
-            dp[r:nc + 1:v] = b
-        cv = nc
-    return bisect_right(dp, W) - 1
+                if entry_at <= slice_last:
+                    env_idx.append(col)
+                    env_from.append(entry_at)
+                # Move the read pointer to the curve active at col.
+                if active >= len(env_idx):
+                    active = len(env_idx) - 1
+                while active + 1 < len(env_idx) and env_from[active + 1] <= col:
+                    active += 1
+                chosen = env_idx[active]
+                candidate_val = slice_vals[chosen] + prefix_weights[col - chosen]
+                if col < group_size:
+                    extra = prefix_weights[col + 1]
+                    if extra < candidate_val:
+                        candidate_val = extra
+                updated[col] = candidate_val
+            table[residue:new_covered + 1:gv] = updated
+        covered = new_covered
+    return bisect_right(table, capacity) - 1
 
 
-def dp_from_frontier(pairs, rem, W, tv, pv, use_value):
-    # Continue from a Pareto frontier with a DP over the remaining items.
-    # pairs holds (weight, -value) frontier points of the processed items;
-    # pv is the total value of the processed items.
-    if use_value:
-        # dp[x] = least weight achieving value at least x.
-        inf = W + 1
-        dp = [inf] * (tv + 1)
-        dp[0] = 0
-        prev_v = 0
-        for w, nv in pairs:
-            v = -nv
-            if v > prev_v:
-                dp[prev_v + 1:v + 1] = [w] * (v - prev_v)
-                prev_v = v
-        rem.sort(key=lambda p: p[1])
-        groups = 0
-        prev_v = -1
-        for w, v in rem:
-            if v != prev_v:
-                groups += 1
-                prev_v = v
-        if len(rem) > groups * (tv.bit_length() + 2) * 3:
-            return grouped_value_dp(dp, rem, W, tv, pv)
-        cv = pv
-        for w, v in rem:
-            nc = cv + v
-            if nc > tv:
-                nc = tv
-            dp[v:nc + 1] = [a if a <= b + w else b + w
-                            for a, b in zip(dp[v:nc + 1], dp)]
-            if v > 1:
-                # The item alone achieves every value below v, so those
-                # entries also improve to at most w. Without this the
-                # array stops being nondecreasing and the final bisect
-                # can land on the wrong answer.
-                dp[1:v] = [a if a <= w else w for a in dp[1:v]]
-            cv = nc
-        return bisect_right(dp, W) - 1
-    # dp[c] = best value with weight exactly c (sentinel below zero when
-    # unreachable; the sentinel can creep up by at most tv in total).
-    dp = [-tv - 1] * (W + 1)
-    for w, nv in pairs:
-        dp[w] = -nv
-    cm = pairs[-1][0]
-    rem.reverse()
-    for w, v in rem:
-        nc = cm + w
-        if nc > W:
-            nc = W
-        dp[w:nc + 1] = [a if a >= b + v else b + v
-                        for a, b in zip(dp[w:nc + 1], dp)]
-        cm = nc
-    return max(dp)
-
-
-def compress_by_weight(items, W):
-    # At most W // w items of weight w can fit; keep the most valuable.
-    buckets = [[] for _ in range(W + 1)]
-    for w, v in items:
-        buckets[w].append(v)
-    red = []
-    for w in range(1, W + 1):
-        b = buckets[w]
-        if b:
-            b.sort(reverse=True)
-            k = W // w
-            if len(b) > k:
-                del b[k:]
-            red += [(w, v) for v in b]
-    return red
-
-
-def compress_by_value(items, tv):
-    # At most tv // v items of value v can be used; keep the lightest.
-    buckets = [[] for _ in range(tv + 1)]
-    for w, v in items:
-        buckets[v].append(w)
-    red = []
-    for v in range(1, tv + 1):
-        b = buckets[v]
-        if b:
-            b.sort()
-            k = tv // v
-            if len(b) > k:
-                del b[k:]
-            red += [(w, v) for w in b]
-    return red
-
-
-def solve_case(items, W, tw, tv):
-    # items: usable items (weight <= W, value > 0); tw/tv their totals.
-    if tw <= W:
-        return tv
-    n = len(items)
-    if W <= 8192 and n > 4 * W:
-        items = compress_by_weight(items, W)
-        n = len(items)
-        tv = sum(v for w, v in items)
-    elif tv <= 8192 and n > 4 * tv:
-        items = compress_by_value(items, tv)
-        n = len(items)
-        tv = sum(v for w, v in items)
-    items.sort(reverse=True)
-    dim = W if W < tv else tv
-    use_value = tv < W
-    # Switch to meet-in-the-middle when the frontier work still ahead
-    # (frontier size times remaining items, and the frontier only grows)
-    # clearly exceeds the packed enumeration cost of about 2**(n/2)
-    # subsets. The factor 1/2 leaves room for frontier growth.
-    mitm_budget = (1 << (n // 2)) // 2 if 20 <= n <= 30 else -1
-    pairs = [(0, 0)]
-    pv = 0
-    for idx in range(n):
-        wi, vi = items[idx]
-        pairs += [(w + wi, nv - vi) for w, nv in pairs if w + wi <= W]
-        pairs.sort()
-        best = 1
-        out = []
-        for p in pairs:
-            if p[1] < best:
-                out.append(p)
-                best = p[1]
-        pairs = out
-        pv += vi
-        f = len(pairs)
-        # Switch only when the DP work saved over the remaining items
-        # outweighs the O(dim) frontier conversion (per-item costs are
-        # roughly f * 300 ns for Pareto vs dim * 45 ns for a DP, hence
-        # the f * 6 > dim form).
-        if f * 6 > dim and dim <= 4000000 and \
-                (n - idx - 1) * (f * 6 - dim) > dim * 2:
-            return dp_from_frontier(pairs, items[idx + 1:], W, tv, pv,
-                                    use_value)
-        if 0 <= mitm_budget < f * (n - idx - 1):
-            return mitm(items, W, tv)
-    return -pairs[-1][1]
-
-
-def main():
-    try:
-        names = os.listdir("/input")
-    except OSError:
-        names = []
-    in_files = sorted(x for x in names if x.endswith(".in"))
-    if in_files:
-        names = in_files
-    if names:
-        in_path = "/input/" + names[0]
-        base = names[0][:-3] if names[0].endswith(".in") else names[0]
-        out_path = "/output/" + base + ".out"
+def packed_capacity_dp(frontier, leftover, capacity, total_value):
+    # Capacity DP packed into a single big integer: lane c, of
+    # lane_bits width, stores the best value reachable with weight
+    # at most c. Taking an item shifts left by lane_bits*w, adds v
+    # per lane (safe: lanes stay below 2**(lane_bits-1), so no
+    # carry crosses lanes), then takes a SWAR lane-wise maximum via
+    # (packed | high_bits) - candidate, whose top lane bits mark
+    # lanes where the old table already wins. lane_bits is the
+    # smallest byte width with total_value < 2**(lane_bits-1).
+    lane_bits = max(16, (total_value.bit_length() + 8) // 8 * 8)
+    lane_bytes = lane_bits // 8
+    # Seed lanes from the Pareto frontier: lane c gets the last
+    # frontier value whose weight does not exceed c.
+    if len(frontier) * 8 < capacity or lane_bits not in (16, 32, 64):
+        seed_bytes = bytearray(lane_bytes * (capacity + 1))
+        frontier_len = len(frontier)
+        for idx in range(frontier_len):
+            fw, fnegv = frontier[idx]
+            next_w = frontier[idx + 1][0] if idx + 1 < frontier_len else capacity + 1
+            if next_w > fw:
+                seed_bytes[lane_bytes * fw:lane_bytes * next_w] = (
+                    (-fnegv).to_bytes(lane_bytes, "little") * (next_w - fw))
+        packed = int.from_bytes(seed_bytes, "little")
     else:
-        in_path = sys.argv[1]
-        out_path = sys.argv[2]
-    with open(in_path, "rb") as fh:
-        data = fh.read()
-    ints = list(map(int, data.split()))
-    out = []
-    if ints:
-        t = ints[0]
-        i = 1
-        for _ in range(t):
-            n = ints[i]
-            w_cap = ints[i + 1]
-            i += 2
-            end = i + 2 * n
-            items = []
-            append = items.append
-            tw = 0
-            tv = 0
-            for j in range(i, end, 2):
-                w = ints[j]
-                v = ints[j + 1]
-                if w <= w_cap and v > 0:
-                    append((w, v))
-                    tw += w
-                    tv += v
-            i = end
-            out.append(str(solve_case(items, w_cap, tw, tv)))
-    with open(out_path, "w") as fh:
-        if out:
-            fh.write("\n".join(out) + "\n")
+        typecode = {16: "H", 32: "I", 64: "Q"}[lane_bits]
+        seed_list = [0] * (capacity + 1)
+        frontier_len = len(frontier)
+        for idx in range(frontier_len):
+            fw, fnegv = frontier[idx]
+            next_w = frontier[idx + 1][0] if idx + 1 < frontier_len else capacity + 1
+            if next_w > fw:
+                seed_list[fw:next_w] = [-fnegv] * (next_w - fw)
+        packed = int.from_bytes(array(typecode, seed_list).tobytes(), "little")
+    # Lane constants: 1 per lane, each lane's top bit, all-ones.
+    unit_lanes = int.from_bytes(
+        (b"\x01" + b"\x00" * (lane_bytes - 1)) * (capacity + 1), "little")
+    high_bits = int.from_bytes(
+        (b"\x00" * (lane_bytes - 1) + b"\x80") * (capacity + 1), "little")
+    all_ones = int.from_bytes(b"\xff" * lane_bytes * (capacity + 1), "little")
+    mask_lane = (1 << lane_bits) - 1
+    top_shift = lane_bits - 1
+    mask_cache = {}
+    value_cache = {}
+    for item_w, item_v in leftover:
+        shift_bits = lane_bits * item_w
+        keep_mask = mask_cache.get(item_w)
+        if keep_mask is None:
+            keep_mask = all_ones ^ ((1 << shift_bits) - 1)
+            mask_cache[item_w] = keep_mask
+        value_packed = value_cache.get(item_v)
+        if value_packed is None:
+            value_packed = item_v * unit_lanes
+            value_cache[item_v] = value_packed
+        candidate = ((packed << shift_bits) + value_packed) & keep_mask
+        diff = (packed | high_bits) - candidate
+        packed = candidate ^ (
+            (packed ^ candidate) & (((diff & high_bits) >> top_shift) * mask_lane))
+    return (packed >> (lane_bits * capacity)) & mask_lane
 
 
-main()
+def packed_value_dp(frontier, leftover, capacity, total_value):
+    # Value DP with at-least semantics in 64-bit lanes: lane x
+    # stores the least weight achieving value at least x. Shift
+    # zero-fill gives lanes below v the weight w, which is exactly
+    # right since the item alone achieves every value below v.
+    # INF = 2**60 keeps INF + w inside its lane.
+    inf_weight = 1 << 60
+    seed_list = [inf_weight] * (total_value + 1)
+    seed_list[0] = 0
+    prev_value = 0
+    for fw, fnegv in frontier:
+        fval = -fnegv
+        if fval > prev_value:
+            seed_list[prev_value + 1:fval + 1] = [fw] * (fval - prev_value)
+            prev_value = fval
+    packed = int.from_bytes(array("Q", seed_list).tobytes(), "little")
+    unit_lanes = int.from_bytes(
+        b"\x01\x00\x00\x00\x00\x00\x00\x00" * (total_value + 1), "little")
+    high_bits = int.from_bytes(
+        b"\x00\x00\x00\x00\x00\x00\x00\x80" * (total_value + 1), "little")
+    all_ones = int.from_bytes(b"\xff" * 8 * (total_value + 1), "little")
+    mask_lane = (1 << 64) - 1
+    weight_cache = {}
+    for item_w, item_v in leftover:
+        weight_packed = weight_cache.get(item_w)
+        if weight_packed is None:
+            weight_packed = item_w * unit_lanes
+            weight_cache[item_w] = weight_packed
+        candidate = ((packed << (64 * item_v)) + weight_packed) & all_ones
+        diff = (candidate | high_bits) - packed
+        packed = candidate ^ (
+            (packed ^ candidate) & (((diff & high_bits) >> 63) * mask_lane))
+    # Binary-search the largest value whose lane weight fits.
+    lo_bound = 0
+    hi_bound = total_value
+    while lo_bound < hi_bound:
+        mid = (lo_bound + hi_bound + 1) >> 1
+        if ((packed >> (64 * mid)) & mask_lane) <= capacity:
+            lo_bound = mid
+        else:
+            hi_bound = mid - 1
+    return lo_bound
+
+
+def continue_with_packed(frontier, leftover, capacity, total_value,
+                         covered_value, prefer_value):
+    # Hand over from the Pareto frontier to a packed DP covering
+    # the items that remain unprocessed.
+    if prefer_value:
+        # The grouped transition wins when few distinct values
+        # remain among the leftover items.
+        distinct = len({val for _w, val in leftover})
+        if len(leftover) > distinct * (total_value.bit_length() + 2) * 3:
+            table = [capacity + 1] * (total_value + 1)
+            table[0] = 0
+            prev_value = 0
+            for fw, fnegv in frontier:
+                fval = -fnegv
+                if fval > prev_value:
+                    table[prev_value + 1:fval + 1] = [fw] * (fval - prev_value)
+                    prev_value = fval
+            return grouped_transition_dp(
+                table, leftover, capacity, total_value, covered_value)
+        return packed_value_dp(frontier, leftover, capacity, total_value)
+    return packed_capacity_dp(frontier, leftover, capacity, total_value)
+
+
+def trim_by_weight(entries, capacity):
+    # At most capacity // w items of weight w can ever fit, so per
+    # weight keep only that many of the most valuable ones.
+    by_weight = [[] for _ in range(capacity + 1)]
+    for weight, value in entries:
+        by_weight[weight].append(value)
+    kept = []
+    for weight in range(1, capacity + 1):
+        bucket = by_weight[weight]
+        if bucket:
+            bucket.sort(reverse=True)
+            limit_keep = capacity // weight
+            if len(bucket) > limit_keep:
+                del bucket[limit_keep:]
+            kept += [(weight, value) for value in bucket]
+    return kept
+
+
+def trim_by_value(entries, total_value):
+    # Symmetrically, at most total_value // v items of value v can
+    # ever be used, so per value keep only that many lightest.
+    by_value = [[] for _ in range(total_value + 1)]
+    for weight, value in entries:
+        by_value[value].append(weight)
+    kept = []
+    for value in range(1, total_value + 1):
+        bucket = by_value[value]
+        if bucket:
+            bucket.sort()
+            limit_keep = total_value // value
+            if len(bucket) > limit_keep:
+                del bucket[limit_keep:]
+            kept += [(weight, value) for weight in bucket]
+    return kept
+
+
+def solve_instance(entries, capacity, sum_w, sum_v):
+    # entries holds usable items only (weight <= capacity,
+    # value > 0); sum_w / sum_v are their total weight and value.
+    if sum_w <= capacity:
+        return sum_v
+    count = len(entries)
+    if count == 0:
+        return 0
+    # Shrink oversized item lists before doing any real work.
+    if capacity <= 8192 and count > 4 * capacity:
+        entries = trim_by_weight(entries, capacity)
+        count = len(entries)
+        sum_v = sum(value for _w, value in entries)
+        sum_w = sum(weight for weight, _v in entries)
+        if sum_w <= capacity:
+            return sum_v
+    elif sum_v <= 8192 and count > 4 * sum_v:
+        entries = trim_by_value(entries, sum_v)
+        count = len(entries)
+        sum_v = sum(value for _w, value in entries)
+        sum_w = sum(weight for weight, _v in entries)
+        if sum_w <= capacity:
+            return sum_v
+    entries.sort(reverse=True)
+    dimension = capacity if capacity < sum_v else sum_v
+    prefer_value = sum_v < capacity
+    # Cost model for abandoning the frontier for a packed DP
+    # (nanoseconds): one Pareto step ~1500 + 300*f, one packed item
+    # ~1500 + 0.45*lane_bits*dimension, frontier conversion
+    # ~3000 + 25*dimension + 300*f. switch_at is the first frontier
+    # size where a step costs more than a packed item (never below
+    # 16); the huge sentinel disables the switch entirely.
+    if count > 24 and dimension <= 1000000:
+        if prefer_value:
+            packed_cost = 1500 + 29 * dimension
+        else:
+            lane_bits = max(16, (sum_v.bit_length() + 8) // 8 * 8)
+            packed_cost = 1500 + lane_bits * dimension * 9 // 20
+        switch_at = max(16, (packed_cost - 1500) // 300 + 1)
+    else:
+        packed_cost = 0
+        switch_at = 1 << 62
+    # Meet-in-the-middle wins when remaining frontier work (frontier
+    # size times remaining items, frontier still growing) clearly
+    # exceeds the roughly 2**(count/2) subsets it would visit.
+    mitm_limit = (1 << (count >> 1)) // 2 if 20 <= count <= 30 else -1
+    frontier = [(0, 0)]
+    covered = 0
+    for pos in range(count):
+        item_w, item_v = entries[pos]
+        frontier += [(w + item_w, nv - item_v)
+                     for w, nv in frontier if w + item_w <= capacity]
+        frontier.sort()
+        # Prune dominated points: keep strictly improving values.
+        threshold = 1
+        pruned = []
+        for point in frontier:
+            if point[1] < threshold:
+                pruned.append(point)
+                threshold = point[1]
+        frontier = pruned
+        covered += item_v
+        frontier_size = len(frontier)
+        remaining_count = count - pos - 1
+        if remaining_count:
+            if frontier_size >= switch_at and \
+                    remaining_count * (1500 + 300 * frontier_size
+                                       - packed_cost) > \
+                    3000 + 25 * dimension + 300 * frontier_size:
+                return continue_with_packed(
+                    frontier, entries[pos + 1:], capacity, sum_v,
+                    covered, prefer_value)
+            if frontier_size >= 32 and 0 <= mitm_limit < frontier_size * remaining_count:
+                return meet_middle_best(entries, capacity, sum_v)
+    return -frontier[-1][1]
+
+
+def entrypoint():
+    # Input discovery: prefer the first .in file under /input (the
+    # judge layout); fall back to explicit argv paths locally.
+    try:
+        dir_entries = os.listdir("/input")
+    except OSError:
+        dir_entries = []
+    input_files = sorted(name for name in dir_entries if name.endswith(".in"))
+    if input_files:
+        dir_entries = input_files
+    if dir_entries:
+        input_path = "/input/" + dir_entries[0]
+        stem = dir_entries[0][:-3] if dir_entries[0].endswith(".in") else dir_entries[0]
+        output_path = "/output/" + stem + ".out"
+    else:
+        input_path = sys.argv[1]
+        output_path = sys.argv[2]
+    with open(input_path, "rb") as handle:
+        raw = handle.read()
+    numbers = list(map(int, raw.split()))
+    answers = []
+    if numbers:
+        cases = numbers[0]
+        cursor = 1
+        for _case in range(cases):
+            item_count = numbers[cursor]
+            capacity = numbers[cursor + 1]
+            cursor += 2
+            stop = cursor + 2 * item_count
+            entries = []
+            push = entries.append
+            sum_w = 0
+            sum_v = 0
+            for offset in range(cursor, stop, 2):
+                weight = numbers[offset]
+                value = numbers[offset + 1]
+                if weight <= capacity and value > 0:
+                    push((weight, value))
+                    sum_w += weight
+                    sum_v += value
+            cursor = stop
+            answers.append(str(solve_instance(entries, capacity, sum_w, sum_v)))
+    with open(output_path, "w") as handle:
+        if answers:
+            handle.write("\n".join(answers) + "\n")
+
+
+entrypoint()
