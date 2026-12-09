@@ -19,11 +19,15 @@ case is cheap for at least one exact method:
   weight-descending order, which is fastest while the frontier stays
   small.
 - If the frontier grows past the point where a DP array is cheaper, the
-  frontier is converted into that array — an exact-weight array for a
-  capacity DP, or an at-least array for a value DP — and the remaining
-  items finish there. Value DP groups equal values and evaluates each
-  group transition as a min-plus convolution with convex prefix sums via
-  a lower-envelope sweep.
+  frontier is converted into that array and the remaining items finish
+  there. In v2 the DP array is packed into a single big integer (SWAR:
+  one lane per capacity, or per value), so each item transition is a
+  shift, a per-lane add, and a lane-wise max/min in C big-integer code
+  instead of a Python loop over cells. Lane width is the smallest byte
+  width that holds every subset value. Value DP still groups equal
+  values and evaluates each group transition as a min-plus convolution
+  with convex prefix sums via a lower-envelope sweep when few distinct
+  values remain.
 - For n ≤ 30 with a fast-growing frontier (values correlated with
   weights), it switches to meet-in-the-middle over packed integers.
 
