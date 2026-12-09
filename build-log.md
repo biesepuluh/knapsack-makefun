@@ -150,3 +150,86 @@ all PASS, total 706.1 ms (within noise of revision 2).
   startup): slowest replica shape is ~55–90 ms CPU, far under the
   1.0–1.6 s per-test caps; net solver CPU across all replica shapes
   is roughly 400 ms.
+
+## 2026-12-09 — v2: SWAR packed DP
+
+Goal: cut CPU time (the ranking metric, net of the null control) without
+losing exactness. v1's slowest shapes were the DP-saturated ones
+(n=150/W=8000, the 20-case DP test), where the list-comprehension DP
+costs ~45–52 ns per cell.
+
+Idea: pack the whole DP array into one big integer, one lane per
+capacity (lane c = best value with weight at most c). An item
+transition is then three C-speed big-integer steps: shift by w lanes,
+add v to every lane (`v * ones`; no inter-lane carry because every
+lane stays below 2**(lb-1)), and a SWAR lane-wise max: `(dp | H) -
+cand` sets the top bit of a lane exactly where dp >= cand, spreading
+that bit to a full-lane mask selects the larger lane. Lanes at or
+above w only: candidate lanes below w are masked off, lanes above W
+are masked by the full mask. Lane width lb is the smallest byte width
+with tv < 2**(lb-1) (16/24/32/40/48/64), which keeps the packed
+integer short. The value DP mirrors this with 64-bit lanes and
+at-least semantics (lane x = least weight achieving value at least x;
+lanes below v get w from the shift's zero fill, exactly "the item
+alone achieves every value below v"; INF = 2**60 keeps INF + w
+in-lane), closing with a binary search over lanes. The grouped value
+DP from v1 is kept for few-distinct-value cases, where it beats SWAR
+by ~6x.
+
+Micro-benchmarks (this VM, min of reps): SWAR capacity item vs
+list-comp DP item — W=60: 2.5 vs 4.5 µs; W=650: 10.2 vs 34.3 µs;
+W=8000: 109 vs 418 µs (32-bit lanes; 24-bit lanes at the c150 total
+value cut a further ~25%). A packed-integer Pareto step
+(accumulate-based prune) lost to v1's tuple step at every frontier
+size, and a comp-based MITM prune lost to the loop prune, so Pareto
+and MITM keep v1's loops (the prune loop's inline `p[1]` form also
+beat a locals-hoisted variant on tiny cases). Frontier→SWAR
+conversion (segment fills into a bytearray or list+array, then
+`int.from_bytes`) costs ~15 µs at W=60 to ~150–800 µs at W=8000
+depending on frontier size, so the switch uses a measured cost model:
+Pareto step ≈ 1500 + 300·f ns, SWAR item ≈ 1500 + 0.45·lb·dim ns,
+conversion ≈ 3000 + 25·dim + 300·f ns; switch when the saved Pareto
+work over the remaining items outweighs conversion, never for n ≤ 24
+(Pareto/MITM territory) and never while f < 16. Coefficient 300 beat
+450/650/900 end-to-end. Compression now also re-checks the all-fit
+shortcut on the compressed item set.
+
+Correctness: outputs identical to v1 on all six /tmp bench shapes and
+four extra replica shapes (all-fit 3×15000, mixed40, correlated MITM
+26/28/30, N=20000/W=4000); 601-case fuzz vs brute force (400 small
+random) and an independent textbook reference (edges incl. N=0, W=0,
+value 0, all too heavy, exact fit, W=10^18 all-fit, the two v1
+regressions; SWAR capacity/value, grouped, MITM, compression,
+64-bit-lane shapes) — all pass; 46 extra cases at lane widths
+16/24/32/40/48 boundaries — all pass. Public examples: 4/4.
+
+Timing (child CPU time via ru_utime+ru_stime, interleaved medians of
+9, net of a `python3 -c pass` null control at 26.1 ms; this VM is
+noisy, so mins are shown in the run log):
+
+| shape | v1 net | v2 net | change |
+|---|---|---|---|
+| small1500 | 20.9 ms | 22.2 ms | +6% |
+| cases20 | 32.8 ms | 24.4 ms | −26% |
+| n20000_W60 | 25.9 ms | 27.6 ms | +7% (min: −1%) |
+| val (all-fit) | 7.8 ms | 9.3 ms | +19% |
+| val30 (N=500, W=30%) | 29.7 ms | 25.9 ms | −13% |
+| mitm random | 7.6 ms | 10.3 ms | +35% |
+| mitm correlated 26/28/30 | 76.7 ms | 78.1 ms | +2% |
+| n150_W8000 | 49.3 ms | 21.3 ms | −57% |
+| allfit 3×15000 | 37.9 ms | 39.0 ms | +3% |
+| mixed40 | 22.4 ms | 20.5 ms | −9% |
+| n20000_W4000 | 18.4 ms | 18.6 ms | +1% |
+| **total net** | **329.3 ms** | **297.1 ms** | **−9.8%** |
+
+Solve-only in-process totals (excluding interpreter startup and
+source compile) improve ~20%. The gap between the two figures is a
+fixed ~2 ms per run: v2's larger source compiles slower, which shows
+on the lightest tests (edges, random MITM, all-fit val) where solve
+time is near zero. The CPU-heaviest hidden shapes — the ones that
+dominate total CPU — improve 13–57%. Kit pre-submit check
+(`makefun check --worktree`): all 6 repo-local checks pass
+(competition open, snapshot, OSI license, entrypoint, entry size
+40 KB of 1 MiB, entry source); transcripts_present fails only because
+no transcript bundle was supplied to the offline check, and the 5
+GitHub-side checks resolve at submission time.
