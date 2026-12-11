@@ -13,31 +13,45 @@ case is cheap for at least one exact method:
 - Input parsing uses one C-speed `map(int, data.split())` pass; per case
   the weights and values are sliced out of the flat list, an all-fit case
   is answered from two C-speed sums, and usable items are filtered with a
-  zip comprehension (a plain indexed loop for tiny cases).
-- Items that cannot fit or have value 0 are dropped; if everything usable
-  fits, the answer is the total value. One- and two-item cases are
-  answered directly.
-- When many items share a small capacity (or a small total value), items
-  are compressed first: per weight only the top `W // w` values can ever
-  be used (symmetrically per value), selected with `heapq.nlargest`.
-- When few distinct values remain, a grouped value DP runs directly:
-  items of equal value with sorted weights have convex prefix sums, so
-  each group transition is a min-plus convolution whose cost matrix is
-  Monge, and divide-and-conquer monotone optimization evaluates it with
-  O(m log m) cheap probes.
-- The main loop is a Pareto-frontier DP over (weight, value) pairs in
-  weight-descending order, which is fastest while the frontier stays
-  small. Once the frontier grows past the point where a DP array is
-  cheaper (a measured cost model, plus a saturation guard), the frontier
-  is converted into a packed DP array: the whole array lives in one big
-  integer (SWAR, one lane per capacity or per value), so each item
-  transition is a shift, a per-lane add, and a lane-wise max/min in C
-  big-integer code. Lane width is the smallest byte width that holds
-  every lane value, and the per-lane constants are cached across cases.
-  Tiny capacities (W <= 64) go straight to the packed DP.
-- For n <= 30 with a fast-growing frontier (values correlated with
-  weights), it switches to meet-in-the-middle over packed integers, with
-  an adaptive mid-enumeration frontier prune and a two-pointer combine.
+  zip comprehension (a plain indexed loop for tiny cases). Oversized
+  item lists with a small capacity are compressed straight from the
+  parallel weight/value lists: per weight only the top `W // w` values
+  can ever be used, selected with `heapq.nlargest`.
+- Tiny cases (fewer than 32 items) take a fast lane: usable items and
+  totals are built in one pass, cases with at most five usable items are
+  answered by subset expansion, and tiny capacities go straight to the
+  packed DP.
+- Exactly proportional values (every `v / w` equal) make the optimum a
+  subset-sum: a bitset over reachable weights finds the heaviest
+  feasible subset and the answer is scaled by the ratio. Detection
+  breaks at the first non-proportional item, so ordinary cases pay
+  almost nothing for the check.
+- The main engine for mid-size cases is iterative core reduction
+  (Pisinger-style): items are ordered by exact efficiency (float sort
+  repaired by cross-multiplication), a small core window around the
+  fractional break item is solved exactly with earlier items fixed in
+  and later items fixed out, and the core expands by every fixed item
+  whose exact fractional bound beats the incumbent until optimality is
+  proven. When the fractional optimum already meets the incumbent, the
+  proof is immediate. Near-equal efficiencies skip the core, since the
+  core would expand to almost every item there.
+- The core (and every case the core declines) is solved by a
+  Pareto-frontier DP over (weight, value) pairs in weight-descending
+  order, which is fastest while the frontier stays small. Once the
+  frontier grows past the point where a DP array is cheaper (a measured
+  cost model, plus a saturation guard), the solver redoes a tight-lane
+  SWAR packed DP from zero: the whole DP table lives in one big integer
+  (one lane per capacity or per value), so each item transition is a
+  shift, a per-lane add, and a lane-wise max/min in C big-integer code.
+  Lane width is the tightest safe width (`total.bit_length() + 1`), and
+  the per-lane constants are cached across cases. Small DP dimensions
+  (at most 2048) go straight to the packed DP.
+- For n <= 34 with a huge DP dimension, it switches to packed
+  meet-in-the-middle: subsets are encoded as single integers, each
+  half's frontier is built by expansion with pruning, and a half whose
+  frontier explodes (near-proportional values barely prune) falls back
+  to Horowitz-Sahni enumeration whose in-place sorts are C-speed merges
+  of two sorted runs. The halves combine with a two-pointer sweep.
 
 See [build-log.md](build-log.md) for design decisions and benchmarks.
 

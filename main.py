@@ -2,122 +2,94 @@ import os
 import sys
 from operator import itemgetter
 
-# Exact 0/1 knapsack solver. Per case: all-fit shortcut, item
-# compression, iterative core reduction (exact fractional bounds
-# fix items far from the break item; a small core is solved
-# exactly and expanded until optimality is proven), and for the
-# core a Pareto-frontier DP handing over to a tight SWAR packed
-# DP or packed meet-in-the-middle.
+# Exact 0/1 knapsack solver, method chosen per case: all-fit
+# shortcut, per-weight item compression, Pisinger-style core
+# reduction (exact fractional bounds fix items far from the break
+# item; the core is solved exactly and expanded until optimality
+# is proven), and for the remaining work a Pareto-frontier DP
+# that hands over to a SWAR packed DP (whole DP table in one big
+# integer, one lane per capacity or value) or packed
+# meet-in-the-middle. Tiny cases take a fast lane.
 
-_SWAR_CONST = {}
+_SWAR = {}
 
 
-def _swar_constants(lanes, lane_bits):
-    # Per-lane constants: 1 in every lane, each lane's top bit, and
-    # all-ones. Cached across cases; built arithmetically so tight
-    # (non-byte-aligned) lane widths work too.
+def _swar_const(lanes, lane_bits):
+    # Cached per-lane constants: 1 in every lane, each lane's top
+    # bit, all-ones. Built arithmetically so tight (non-byte-
+    # aligned) lane widths work too.
     key = (lanes, lane_bits)
-    const = _SWAR_CONST.get(key)
+    const = _SWAR.get(key)
     if const is None:
         mask_lane = (1 << lane_bits) - 1
         unit = ((1 << (lane_bits * lanes)) - 1) // mask_lane
-        high = unit << (lane_bits - 1)
-        all_ones = (1 << (lane_bits * lanes)) - 1
-        const = (unit, high, all_ones)
-        _SWAR_CONST[key] = const
+        const = (unit, unit << (lane_bits - 1),
+                 (1 << (lane_bits * lanes)) - 1)
+        _SWAR[key] = const
     return const
 
 
-def _build_packed(segments, lanes, lane_bits):
-    # Pack segment fills into one integer (byte-aligned lanes):
-    # lane i takes the value of the last segment starting at or
-    # before i. segments are (start, value), starts rising.
-    lane_bytes = lane_bits // 8
-    buf = bytearray(lane_bytes * lanes)
-    for idx in range(len(segments)):
-        start, value = segments[idx]
-        end = segments[idx + 1][0] if idx + 1 < len(segments) else lanes
-        if end > start:
-            buf[lane_bytes * start:lane_bytes * end] = (
-                value.to_bytes(lane_bytes, "little") * (end - start))
-    return int.from_bytes(buf, "little")
-
-
 def _capacity_loop(packed, items, capacity, lane_bits):
-    # SWAR capacity DP: lane c = best value with weight at most c.
-    # (packed | high) - candidate sets a lane's top bit exactly
+    # SWAR capacity DP: lane c = best value with weight at most
+    # c. (packed | high) - cand sets a lane's top bit exactly
     # where the old table wins; top bits expand to lane masks.
     # Lane sums stay below 2**(lane_bits-1): no inter-lane carry.
-    unit, high, all_ones = _swar_constants(capacity + 1, lane_bits)
-    top_shift = lane_bits - 1
+    unit, high, all_ones = _swar_const(capacity + 1, lane_bits)
+    top = lane_bits - 1
     mask_lane = (1 << lane_bits) - 1
     for iw, iv in items:
-        candidate = ((packed + iv * unit) << (lane_bits * iw)) & all_ones
-        wins = ((packed | high) - candidate) & high
-        packed = candidate ^ (
-            (packed ^ candidate) & ((wins >> top_shift) * mask_lane))
+        cand = ((packed + iv * unit) << (lane_bits * iw)) & all_ones
+        wins = ((packed | high) - cand) & high
+        packed = cand ^ ((packed ^ cand) & ((wins >> top) * mask_lane))
     return (packed >> (lane_bits * capacity)) & mask_lane
 
 
 def _value_loop(packed, items, capacity, total_value, lane_bits):
-    # SWAR value-DP transitions, at-least semantics: lane x = least
-    # weight achieving value at least x. INF = capacity + 1 and
+    # SWAR value DP, at-least semantics: lane x = least weight
+    # achieving value at least x. INF = capacity + 1 and
     # 2*capacity + 1 < 2**(lane_bits-1) keeps INF + w in-lane.
-    unit, high, all_ones = _swar_constants(total_value + 1, lane_bits)
-    top_shift = lane_bits - 1
+    unit, high, all_ones = _swar_const(total_value + 1, lane_bits)
+    top = lane_bits - 1
     mask_lane = (1 << lane_bits) - 1
     for iw, iv in items:
-        candidate = ((packed << (lane_bits * iv)) + iw * unit) & all_ones
-        wins = ((candidate | high) - packed) & high
-        packed = candidate ^ (
-            (packed ^ candidate) & ((wins >> top_shift) * mask_lane))
-    lo_bound = 0
-    hi_bound = total_value
-    while lo_bound < hi_bound:
-        mid = (lo_bound + hi_bound + 1) >> 1
+        cand = ((packed << (lane_bits * iv)) + iw * unit) & all_ones
+        wins = ((cand | high) - packed) & high
+        packed = cand ^ ((packed ^ cand) & ((wins >> top) * mask_lane))
+    lo, hi = 0, total_value
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
         if ((packed >> (lane_bits * mid)) & mask_lane) <= capacity:
-            lo_bound = mid
+            lo = mid
         else:
-            hi_bound = mid - 1
-    return lo_bound
+            hi = mid - 1
+    return lo
 
 
-def packed_capacity_dp(frontier, items, capacity, total_value):
-    # Byte-aligned capacity DP seeded from a Pareto frontier.
-    lane_bits = max(16, (total_value.bit_length() + 8) // 8 * 8)
-    segments = [(fw, -fnegv) for fw, fnegv in frontier]
-    packed = _build_packed(segments, capacity + 1, lane_bits)
-    return _capacity_loop(packed, items, capacity, lane_bits)
-
-
-def packed_capacity_dp_tight(items, capacity, total_value):
-    # Zero-seed capacity DP at the tightest safe lane width;
-    # narrower lanes shrink every big-integer operation.
+def capacity_dp_tight(items, capacity, total_value):
+    # Zero-seed capacity DP at the tightest safe lane width.
     return _capacity_loop(0, items, capacity, total_value.bit_length() + 1)
 
 
-def packed_value_dp_tight(items, capacity, total_value):
+def value_dp_tight(items, capacity, total_value):
     # Zero-seed value DP, tight lanes. Seed: lane 0 = 0, higher
     # lanes = INF, which is INF * (unit - 1).
     lane_bits = (2 * capacity + 1).bit_length() + 1
-    unit, _high, _all = _swar_constants(total_value + 1, lane_bits)
-    packed = (capacity + 1) * (unit - 1)
-    return _value_loop(packed, items, capacity, total_value, lane_bits)
+    unit, _high, _all = _swar_const(total_value + 1, lane_bits)
+    return _value_loop((capacity + 1) * (unit - 1), items, capacity,
+                       total_value, lane_bits)
 
 
-def meet_middle_best(entries, capacity, total_value):
-    # Packed meet-in-the-middle: subsets encoded as
-    # (weight << value_bits) | value never carry into the weight
-    # field, so packed <= limit_packed is exactly weight <=
-    # capacity. Entries arrive sorted by descending weight, so
-    # the heavy half's subsets stay few. Each half's frontier is
-    # built by expansion; a half whose frontier explodes falls
-    # back to subset enumeration. Two-pointer combine.
+def meet_middle(entries, capacity, total_value):
+    # Packed meet-in-the-middle: a subset is encoded as
+    # (weight << value_bits) | value, so packed <= limit is
+    # exactly weight <= capacity. Each half's Pareto frontier is
+    # built by expansion (falling back to subset enumeration if
+    # it explodes); the halves combine with a two-pointer sweep.
     value_bits = total_value.bit_length()
     value_mask = (1 << value_bits) - 1
-    limit_packed = ((capacity + 1) << value_bits) - 1
+    limit = ((capacity + 1) << value_bits) - 1
 
-    def prune_sorted(packed):
+    def prune(packed):
         # packed sorted ascending: compact in place to strictly
         # improving values (writes only move to earlier slots).
         mask = value_mask
@@ -140,10 +112,12 @@ def meet_middle_best(entries, capacity, total_value):
         return packed
 
     def extract(packed):
-        # Final prune of a sorted packed list into parallel
-        # weight/value lists (the combine sweep reads those).
+        # packed sorted ascending: build the Pareto frontier as
+        # parallel weight/value lists in one pass, stopping at
+        # the weight limit (overweight subsets sort last).
         mask = value_mask
         vb = value_bits
+        lim = limit
         weights = []
         values = []
         w_push = weights.append
@@ -151,6 +125,8 @@ def meet_middle_best(entries, capacity, total_value):
         peak = -1
         prev_w = -1
         for entry in packed:
+            if entry > lim:
+                break
             val = entry & mask
             if val > peak:
                 wt = entry >> vb
@@ -165,70 +141,69 @@ def meet_middle_best(entries, capacity, total_value):
 
     def half_frontier(segment):
         vb = value_bits
-        limit = limit_packed
+        lim = limit
         frontier = [0]
-        for item_w, item_v in segment:
-            delta = (item_w << vb) | item_v
-            frontier += [q for p in frontier if (q := p + delta) <= limit]
-            if len(frontier) > 1024:
+        fsort = frontier.sort
+        for iw, iv in segment:
+            delta = (iw << vb) | iv
+            frontier += [q for p in frontier if (q := p + delta) <= lim]
+            if len(frontier) > 256:
                 return None
-            frontier.sort()
-            prune_sorted(frontier)
+            fsort()
+            prune(frontier)
         return extract(frontier)
 
-    def subset_frontier(segment):
+    def plain_hs(segment):
+        # Horowitz-Sahni enumeration for a half whose frontier
+        # explodes (near-proportional values barely prune): the
+        # appended shifted copy of a sorted list is itself
+        # sorted, so each in-place sort is a C-speed merge of
+        # two runs; one extract pass at the end.
         vb = value_bits
-        limit = limit_packed
         packed = [0]
-        prune_at = 2048
-        for item_w, item_v in segment:
-            delta = (item_w << vb) | item_v
-            packed += [q for p in packed if (q := p + delta) <= limit]
-            if len(packed) >= prune_at:
-                packed.sort()
-                before = len(packed)
-                prune_sorted(packed)
-                if len(packed) * 4 > before * 3:
-                    prune_at = len(packed) * 2
-        packed.sort()
+        psort = packed.sort
+        for iw, iv in segment:
+            delta = (iw << vb) | iv
+            packed += [p + delta for p in packed]
+            psort()
         return extract(packed)
 
     half = len(entries) >> 1
-    seg_left = entries[:half]
-    seg_right = entries[half:]
-    front_left = half_frontier(seg_left)
-    if front_left is None:
-        front_left = subset_frontier(seg_left)
-    front_right = half_frontier(seg_right)
-    if front_right is None:
-        front_right = subset_frontier(seg_right)
-    weights_left, values_left = front_left
-    weights_right, values_right = front_right
-    if len(weights_right) > len(weights_left):
-        weights_left, values_left, weights_right, values_right = (
-            weights_right, values_right, weights_left, values_left)
-    optimum = 0
-    pos = len(weights_left) - 1
-    for cand_w, cand_v in zip(weights_right, values_right):
+    left = half_frontier(entries[:half])
+    if left is None:
+        left = plain_hs(entries[:half])
+    right = half_frontier(entries[half:])
+    if right is None:
+        right = plain_hs(entries[half:])
+    wl, vl = left
+    wr, vr = right
+    if len(wr) > len(wl):
+        wl, vl, wr, vr = wr, vr, wl, vl
+    best = 0
+    pos = len(wl) - 1
+    for cand_w, cand_v in zip(wr, vr):
         room = capacity - cand_w
-        while pos >= 0 and weights_left[pos] > room:
+        while pos >= 0 and wl[pos] > room:
             pos -= 1
         if pos < 0:
             break
-        combined = cand_v + values_left[pos]
-        if combined > optimum:
-            optimum = combined
-    return optimum
+        combined = cand_v + vl[pos]
+        if combined > best:
+            best = combined
+    return best
 
 
-def trim_by_weight(entries, capacity):
-    # At most capacity // w items of weight w can ever fit, so per
-    # weight keep only that many of the most valuable ones.
+def trim(pairs, capacity):
+    # At most capacity // w items of weight w can ever fit, so
+    # per weight keep only that many of the most valuable ones.
+    # pairs may be a zip of parallel weight/value lists or an
+    # entries list; unusable items are filtered in the pass.
     from heapq import nlargest
     by_weight = [[] for _ in range(capacity + 1)]
     appends = [bucket.append for bucket in by_weight]
-    for weight, value in entries:
-        appends[weight](value)
+    for weight, value in pairs:
+        if value > 0 and weight <= capacity:
+            appends[weight](value)
     kept = [(0, value) for value in by_weight[0]]
     for weight in range(1, capacity + 1):
         bucket = by_weight[weight]
@@ -240,74 +215,65 @@ def trim_by_weight(entries, capacity):
     return kept
 
 
-def _solve_standard(entries, capacity, sum_w, sum_v):
+def solve_standard(entries, capacity, sum_w, sum_v):
     # entries holds usable items only (weight <= capacity,
-    # value > 0); sum_w / sum_v are their total weight and value.
+    # value > 0); sum_w / sum_v are their totals.
     if sum_w <= capacity:
         return sum_v
     count = len(entries)
-    if count == 0:
-        return 0
-    if count == 1:
-        return entries[0][1]
-    if count == 2:
-        (w1, v1), (w2, v2) = entries
-        best = v1 if v1 >= v2 else v2
-        if w1 + w2 <= capacity and v1 + v2 > best:
-            best = v1 + v2
-        return best
+    # Exactly proportional values (v_i / w_i constant) make the
+    # optimum a subset-sum: maximize subset weight with a
+    # bitset, then scale by the ratio. Detection breaks at the
+    # first non-proportional item, so it costs almost nothing
+    # on ordinary cases.
+    w0, v0 = entries[0]
+    if w0 > 0 and capacity <= 1000000 and \
+            all(v * w0 == v0 * w for w, v in entries):
+        bits = 1
+        mask = (1 << (capacity + 1)) - 1
+        for w, _v in entries:
+            bits = (bits | (bits << w)) & mask
+        return (bits.bit_length() - 1) * v0 // w0
     prefer_value = sum_v < capacity
-    # Direct tight packed DP for small DP dimensions: a packed
-    # item over at most ~2048 lanes costs less than a Pareto step
-    # once the frontier saturates a visible share of the
-    # dimension, and the zero seed makes the tight width free.
+    # Direct tight packed DP for small DP dimensions: the zero
+    # seed makes the tight width free.
     if count >= 12:
         if prefer_value:
             if sum_v <= 2048:
-                return packed_value_dp_tight(entries, capacity, sum_v)
+                return value_dp_tight(entries, capacity, sum_v)
         elif capacity <= 2048:
-            return packed_capacity_dp_tight(entries, capacity, sum_v)
+            return capacity_dp_tight(entries, capacity, sum_v)
     entries.sort(reverse=True)
-    # Small n with a huge DP dimension: the packed DP can never pay
-    # off, so go straight to meet-in-the-middle instead of warming
-    # up a frontier that MITM would only rebuild.
+    # Small n with a huge DP dimension: packed DP can never pay
+    # off, so go straight to meet-in-the-middle.
     if 16 <= count <= 34 and capacity > 200000 and sum_v > 200000:
-        return meet_middle_best(entries, capacity, sum_v)
+        return meet_middle(entries, capacity, sum_v)
     dimension = capacity if capacity < sum_v else sum_v
-    # Cost model (ns) for abandoning the frontier: Pareto step
-    # ~1500 + 300*f, packed item ~1200 + 0.4*lane_bits*dimension,
-    # frontier conversion ~3000 + 25*dimension + 300*f. The
-    # capacity side seeds a byte-aligned DP from the frontier (or
-    # redoes tight from zero when that undercuts seed + width
-    # saving); the value side always redoes tight (its seed is
-    # one multiply). switch_at is where a step first costs more
-    # than a packed item; the sentinel disables the switch.
+    # Cost model (ns) for abandoning the frontier and redoing
+    # the tight packed DP from zero: Pareto step ~1500 + 300*f,
+    # packed item ~1200 + 0.4*lane_bits*dimension. Switch when
+    # the remaining Pareto steps cost more than the packed DP
+    # over all items, or when the frontier saturates a visible
+    # share of the dimension with many items left.
     if count >= 12 and dimension <= 1000000:
         if prefer_value:
             lane_bits = (2 * capacity + 1).bit_length() + 1
-            packed_cost = 1200 + lane_bits * dimension * 2 // 5
-            packed_cost_tight = packed_cost
-            tight_bits = lane_bits
         else:
-            lane_bits = max(16, (sum_v.bit_length() + 8) // 8 * 8)
-            tight_bits = sum_v.bit_length() + 1
-            packed_cost = 1200 + lane_bits * dimension * 2 // 5
-            packed_cost_tight = 1200 + tight_bits * dimension * 2 // 5
+            lane_bits = sum_v.bit_length() + 1
+        packed_cost = 1200 + lane_bits * dimension * 2 // 5
         switch_at = max(16, (packed_cost - 1500) // 300 + 1)
     else:
         packed_cost = 0
-        packed_cost_tight = 0
-        tight_bits = 0
-        lane_bits = 0
         switch_at = 1 << 62
     frontier = [(0, 0)]
+    fsort = frontier.sort
     for pos in range(count):
         item_w, item_v = entries[pos]
         frontier += [(nw, nv - item_v)
                      for w, nv in frontier if (nw := w + item_w) <= capacity]
-        frontier.sort()
-        # Prune dominated points in place: keep strictly improving
-        # values (writes only move to earlier slots).
+        fsort()
+        # Prune dominated points in place: keep strictly
+        # improving values (writes only move to earlier slots).
         threshold = 1
         keep = 0
         for point in frontier:
@@ -317,47 +283,36 @@ def _solve_standard(entries, capacity, sum_w, sum_v):
                 keep += 1
                 threshold = nv
         del frontier[keep:]
-        remaining_count = count - pos - 1
-        if remaining_count:
-            frontier_size = len(frontier)
-            # Switch when the cost model says the packed DP wins,
-            # or when the frontier spans a visible share of the
-            # dimension with many items left (saturation ahead).
-            if frontier_size >= switch_at and \
-                    (remaining_count * (1500 + 300 * frontier_size
-                                        - packed_cost) >
-                     3000 + 25 * dimension + 300 * frontier_size or
-                     (frontier_size * 24 >= dimension
-                      and remaining_count >= 24)):
+        remaining = count - pos - 1
+        if remaining:
+            fsize = len(frontier)
+            if fsize >= switch_at and \
+                    (remaining * (1500 + 300 * fsize - packed_cost) >
+                     (pos + 1) * packed_cost or
+                     (fsize * 24 >= dimension and remaining >= 24)):
                 if prefer_value:
-                    return packed_value_dp_tight(entries, capacity, sum_v)
-                if tight_bits < lane_bits and \
-                        (pos + 1) * packed_cost_tight < \
-                        3000 + 25 * dimension + 300 * frontier_size + \
-                        remaining_count * (packed_cost - packed_cost_tight):
-                    return packed_capacity_dp_tight(
-                        entries, capacity, sum_v)
-                return packed_capacity_dp(
-                    frontier, entries[pos + 1:], capacity, sum_v)
-            if 16 <= count <= 34 and frontier_size >= 96 and \
-                    remaining_count >= 6 and \
-                    frontier_size * remaining_count > 4096:
-                return meet_middle_best(entries, capacity, sum_v)
+                    return value_dp_tight(entries, capacity, sum_v)
+                return capacity_dp_tight(entries, capacity, sum_v)
+            if 16 <= count <= 34 and fsize >= 96 and remaining >= 6 and \
+                    fsize * remaining > 4096:
+                return meet_middle(entries, capacity, sum_v)
     return -frontier[-1][1]
 
 
-def _core_solve(entries, capacity):
-    # Iterative core reduction (Pisinger-style). Items ordered by
-    # exact efficiency; a core window around the fractional break
-    # item is solved exactly with earlier items fixed in and later
+def core_solve(entries, capacity):
+    # Iterative core reduction. Items ordered by exact
+    # efficiency; a core window around the fractional break item
+    # is solved exactly with earlier items fixed in and later
     # items fixed out. Core solution + fixed-in items is an
-    # achievable LB; solutions violating a fix are bounded by
-    # exact fractional optima. If every bound is at most LB, LB
-    # is optimal; else violating items join the core. Returns the
-    # optimum, or None to fall back.
+    # achievable lower bound; if the fractional optimum already
+    # meets it, it is optimal. Otherwise solutions violating a
+    # fix are bounded by exact fractional optima and violating
+    # items join the core. Returns the optimum, or None to fall
+    # back to the standard solver.
     from bisect import bisect_right
     from itertools import accumulate
     zero_v = 0
+    max_v = 0
     items = []
     for weight, value in entries:
         if weight == 0:
@@ -366,6 +321,8 @@ def _core_solve(entries, capacity):
             return None
         else:
             items.append((weight, value))
+            if value > max_v:
+                max_v = value
     count = len(items)
     if count < 24:
         return None
@@ -373,27 +330,26 @@ def _core_solve(entries, capacity):
     # Repair the float-ratio order to the exact ratio order.
     swaps = 0
     pos = 0
+    limit_swaps = 8 * count
     while pos < count - 1:
         w1, v1 = ordered[pos]
         w2, v2 = ordered[pos + 1]
         if v1 * w2 < v2 * w1:
             ordered[pos], ordered[pos + 1] = ordered[pos + 1], ordered[pos]
             swaps += 1
-            if swaps > 8 * count:
+            if swaps > limit_swaps:
                 return None
             if pos:
                 pos -= 1
         else:
             pos += 1
-    if count <= 34:
-        # Near-equal efficiencies make every fractional bound
-        # nearly tight, so the core would expand to almost every
-        # item; meet-in-the-middle handles those cases directly.
-        w_first, v_first = ordered[0]
-        w_last, v_last = ordered[count - 1]
-        spread_num = v_first * w_last - v_last * w_first
-        if spread_num * 1000000 < v_first * w_last:
-            return None
+    # Near-equal efficiencies make every fractional bound nearly
+    # tight, so the core would expand to almost every item; the
+    # standard solver handles those cases directly.
+    w_first, v_first = ordered[0]
+    w_last, v_last = ordered[count - 1]
+    if (v_first * w_last - v_last * w_first) * 1000000 < v_first * w_last:
+        return None
     get_w = itemgetter(0)
     get_v = itemgetter(1)
     prefix_w = list(accumulate(map(get_w, ordered), initial=0))
@@ -401,85 +357,95 @@ def _core_solve(entries, capacity):
     if prefix_w[count] <= capacity:
         return None
     break_idx = bisect_right(prefix_w, capacity) - 1
-
-    # Achievable LB: integer greedy in efficiency order, or the
-    # best single item.
+    # Fractional optimum (upper bound), as a numerator over the
+    # break item's weight.
+    w_break, v_break = ordered[break_idx]
+    bound_num = (zero_v + prefix_v[break_idx]) * w_break + \
+        (capacity - prefix_w[break_idx]) * v_break
+    # Achievable lower bound: integer greedy in efficiency
+    # order, or the best single item.
     room = capacity
     lb_best = zero_v
     for weight, value in ordered:
         if weight <= room:
             room -= weight
             lb_best += value
-    best_single = zero_v + max(map(get_v, ordered))
-    if best_single > lb_best:
-        lb_best = best_single
-    half_window = 5
-    lo = break_idx - half_window
+    if zero_v + max_v > lb_best:
+        lb_best = zero_v + max_v
+    if bound_num <= lb_best * w_break:
+        return lb_best
+    lo = break_idx - 5
     if lo < 0:
         lo = 0
-    hi = break_idx + half_window
+    hi = break_idx + 5
     if hi > count - 1:
         hi = count - 1
     in_core = bytearray(count)
     for idx in range(lo, hi + 1):
         in_core[idx] = 1
+    core_items = ordered[lo:hi + 1]
+    # Items before lo are all fixed in.
+    fixed_w = prefix_w[lo]
+    fixed_v = zero_v + prefix_v[lo]
     core_size = hi - lo + 1
     for _round in range(6):
-        fixed_w = 0
-        fixed_v = zero_v
-        core_items = []
-        for idx in range(count):
-            weight, value = ordered[idx]
-            if in_core[idx]:
-                core_items.append((weight, value))
-            elif idx < break_idx:
-                fixed_w += weight
-                fixed_v += value
         cap_core = capacity - fixed_w
         usable_core = [(w, v) for w, v in core_items if w <= cap_core]
-        lb_core = fixed_v + _solve_standard(
+        lb_core = fixed_v + solve_standard(
             usable_core, cap_core,
             sum(map(get_w, usable_core)), sum(map(get_v, usable_core)))
         if lb_core > lb_best:
             lb_best = lb_core
-        # Violators: fixed items whose fractional bound (dropping
-        # a fixed-in item, or taking a fixed-out item) exceeds
-        # lb_best. The bound is extra + intpart + rem * v_k / w_k
-        # from the fractional fill skipping idx, compared against
-        # lb_best by cross-multiplication.
+            if bound_num <= lb_best * w_break:
+                return lb_best
+        # Violators: fixed items whose fractional bound
+        # (dropping a fixed-in item, or taking a fixed-out item)
+        # exceeds lb_best. The bound is extra + intpart +
+        # rem * v_k / w_k from the fractional fill skipping
+        # idx, compared against lb_best by cross-multiplication.
         violators = []
         for idx in range(count):
             if in_core[idx]:
                 continue
             wi, vi = ordered[idx]
             if idx < break_idx:
+                # The fill skipping idx reaches past idx, so the
+                # first bisect of the general form is settled.
                 extra = 0
-                cap = capacity
+                k = bisect_right(prefix_w, capacity + wi,
+                                 idx + 1, count + 1) - 1
+                intpart = prefix_v[idx] + prefix_v[k] - prefix_v[idx + 1]
+                rem = capacity + wi - prefix_w[k]
             elif wi <= capacity:
                 extra = vi
                 cap = capacity - wi
+                k = bisect_right(prefix_w, cap, 0, idx + 1) - 1
+                if k < idx:
+                    intpart = prefix_v[k]
+                    rem = cap - prefix_w[k]
+                else:
+                    k = bisect_right(prefix_w, cap + wi,
+                                     idx + 1, count + 1) - 1
+                    intpart = prefix_v[idx] + prefix_v[k] - prefix_v[idx + 1]
+                    rem = cap + wi - prefix_w[k]
             else:
                 continue
-            k = bisect_right(prefix_w, cap, 0, idx + 1) - 1
-            if k < idx:
-                intpart = prefix_v[k]
-                rem = cap - prefix_w[k]
-            else:
-                k = bisect_right(prefix_w, cap + wi, idx + 1, count + 1) - 1
-                intpart = prefix_v[idx] + prefix_v[k] - prefix_v[idx + 1]
-                rem = cap + wi - prefix_w[k]
             if k >= count:
                 if zero_v + extra + intpart > lb_best:
                     violators.append(idx)
             else:
                 wk, vk = ordered[k]
-                if (zero_v + extra + intpart) * wk + rem * vk > \
-                        lb_best * wk:
+                if (zero_v + extra + intpart) * wk + rem * vk > lb_best * wk:
                     violators.append(idx)
         if not violators:
             return lb_best
         for idx in violators:
             in_core[idx] = 1
+            wi, vi = ordered[idx]
+            core_items.append((wi, vi))
+            if idx < break_idx:
+                fixed_w -= wi
+                fixed_v -= vi
         core_size += len(violators)
         if core_size > (3 * count) // 4:
             return None
@@ -488,32 +454,32 @@ def _core_solve(entries, capacity):
 
 def solve_instance(entries, capacity, sum_w, sum_v):
     # entries holds usable items only (weight <= capacity,
-    # value > 0); sum_w / sum_v are their total weight and value.
+    # value > 0); sum_w / sum_v are their totals.
     if sum_w <= capacity:
         return sum_v
     count = len(entries)
-    # Shrink oversized item lists before doing any real work: at
-    # most capacity // w items of weight w can ever fit.
+    # Shrink oversized item lists before real work: at most
+    # capacity // w items of weight w can ever fit.
     if capacity <= 8192 and count > 4 * capacity:
-        entries = trim_by_weight(entries, capacity)
+        entries = trim(entries, capacity)
         count = len(entries)
         sum_v = sum(value for _w, value in entries)
         sum_w = sum(weight for weight, _v in entries)
         if sum_w <= capacity:
             return sum_v
     if capacity <= 64 and count >= 6:
-        return packed_capacity_dp_tight(entries, capacity, sum_v)
+        return capacity_dp_tight(entries, capacity, sum_v)
     dimension = capacity if capacity < sum_v else sum_v
     if count >= 24 and capacity > 64 and dimension > 256:
-        answer = _core_solve(entries, capacity)
+        answer = core_solve(entries, capacity)
         if answer is not None:
             return answer
-    return _solve_standard(entries, capacity, sum_w, sum_v)
+    return solve_standard(entries, capacity, sum_w, sum_v)
 
 
 def entrypoint():
-    # Input discovery: prefer the first .in file under /input (the
-    # judge layout); fall back to explicit argv paths locally.
+    # Input discovery: prefer the first .in file under /input
+    # (the judge layout); fall back to explicit argv paths.
     try:
         names = sorted(os.listdir("/input"))
     except OSError:
@@ -542,6 +508,8 @@ def entrypoint():
             cursor += 2
             stop = cursor + 2 * item_count
             if item_count < 32:
+                # Fast lane for tiny cases: build usable items
+                # and totals in one pass, then answer directly.
                 entries = []
                 push = entries.append
                 sum_w = 0
@@ -556,23 +524,34 @@ def entrypoint():
                 cursor = stop
                 if sum_w <= capacity:
                     answers.append(str(sum_v))
-                elif capacity <= 64 and len(entries) >= 6:
-                    answers.append(str(packed_capacity_dp_tight(
+                    continue
+                if len(entries) <= 5:
+                    subs = [(0, 0)]
+                    for iw, iv in entries:
+                        subs += [(a + iw, b + iv) for a, b in subs
+                                 if a + iw <= capacity]
+                    answers.append(str(max(b for _a, b in subs)))
+                    continue
+                if capacity <= 64:
+                    answers.append(str(capacity_dp_tight(
                         entries, capacity, sum_v)))
-                else:
-                    answers.append(str(solve_instance(
-                        entries, capacity, sum_w, sum_v)))
+                    continue
+                answers.append(str(solve_instance(
+                    entries, capacity, sum_w, sum_v)))
                 continue
             weights = numbers[cursor:stop:2]
             values = numbers[cursor + 1:stop:2]
             cursor = stop
             if sum(weights) <= capacity:
-                # Every item fits (weights are nonnegative), so the
-                # answer is the total value.
+                # Every item fits (weights are nonnegative), so
+                # the answer is the total value.
                 answers.append(str(sum(values)))
                 continue
-            entries = [(w, v) for w, v in zip(weights, values)
-                       if w <= capacity and v > 0]
+            if capacity <= 2048 and item_count > 4 * capacity:
+                entries = trim(zip(weights, values), capacity)
+            else:
+                entries = [(w, v) for w, v in zip(weights, values)
+                           if w <= capacity and v > 0]
             sum_w = sum(map(get_w, entries))
             sum_v = sum(map(get_v, entries))
             answers.append(str(solve_instance(entries, capacity, sum_w, sum_v)))
